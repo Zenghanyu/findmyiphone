@@ -12,6 +12,8 @@ struct ContentView: View {
         .tag(AppTab.ink)
       NavigationStack { RemindersView() }
         .tag(AppTab.reminders)
+      NavigationStack { SavedTagsView() }
+        .tag(AppTab.tags)
     }
     .toolbar(.hidden, for: .tabBar)
     .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -19,6 +21,7 @@ struct ContentView: View {
         tabButton(.device, title: model.t("设备", "Device"), systemImage: "iphone")
         tabButton(.ink, title: model.t("显示", "Display"), systemImage: "photo")
         tabButton(.reminders, title: model.t("提醒", "Reminders"), systemImage: "bell")
+        tabButton(.tags, title: model.t("标签", "Tags"), systemImage: "tag")
       }
       .padding(.top, 6)
       .background(Color.efBackground)
@@ -52,12 +55,9 @@ struct ContentView: View {
       model.selectedTab = tab
     } label: {
       VStack(spacing: 4) {
-        Image(
-          systemName: model.selectedTab == tab && tab == .ink
-            ? "photo.fill"
-            : model.selectedTab == tab && tab == .reminders ? "bell.fill" : systemImage
-        )
-        .font(.system(size: 20, weight: .medium))
+        Image(systemName: systemImage)
+          .symbolVariant(model.selectedTab == tab && tab != .device ? .fill : .none)
+          .font(.system(size: 20, weight: .medium))
         Text(title)
           .font(.caption2)
       }
@@ -73,7 +73,18 @@ struct ContentView: View {
     .buttonStyle(PressFeedbackStyle())
     .foregroundStyle(model.selectedTab == tab ? Color.efText : Color.efSubtext)
     .accessibilityLabel(title)
-    .accessibilityIdentifier(tab == .device ? "设备标签" : tab == .ink ? "墨水屏标签" : "提醒标签")
+    .accessibilityIdentifier(tab.accessibilityID)
     .accessibilityAddTraits(model.selectedTab == tab ? .isSelected : [])
+  }
+}
+
+private extension AppTab {
+  var accessibilityID: String {
+    switch self {
+    case .device: "设备标签"
+    case .ink: "墨水屏标签"
+    case .reminders: "提醒标签"
+    case .tags: "标签标签"
+    }
   }
 }

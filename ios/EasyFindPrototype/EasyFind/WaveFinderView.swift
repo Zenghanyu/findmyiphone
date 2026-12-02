@@ -1,20 +1,14 @@
 import SwiftUI
 
-private struct FinderBeam: Shape {
-  let direction: Angle
-
+private struct FinderArrowhead: Shape {
   func path(in rect: CGRect) -> Path {
     let center = CGPoint(x: rect.midX, y: rect.midY)
-    let radius = min(rect.width, rect.height) * 0.48
+    let radius = min(rect.width, rect.height) / 2
     var path = Path()
-    path.move(to: center)
-    path.addArc(
-      center: center,
-      radius: radius,
-      startAngle: direction - .degrees(23),
-      endAngle: direction + .degrees(23),
-      clockwise: false
-    )
+    path.move(to: CGPoint(x: center.x, y: center.y - radius))
+    path.addLine(to: CGPoint(x: center.x + radius * 0.77, y: center.y + radius * 0.62))
+    path.addLine(to: CGPoint(x: center.x, y: center.y + radius * 0.32))
+    path.addLine(to: CGPoint(x: center.x - radius * 0.77, y: center.y + radius * 0.62))
     path.closeSubpath()
     return path
   }
@@ -22,104 +16,50 @@ private struct FinderBeam: Shape {
 
 struct WaveFinderView: View {
   let distance: Double?
-  let direction: Angle?
+  let azimuth: Double?  // SDK degrees, clockwise from screen up.
 
   @Environment(AppModel.self) private var model
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var isPulsing = false
-  @State private var scanAngle = 0.0
 
   var body: some View {
-    GeometryReader { proxy in
-      let side = min(proxy.size.width, proxy.size.height)
-      let targetRadius = side * 0.36
-
-      ZStack {
-        Circle()
-          .fill(Color.efPaper.opacity(0.4))
-        Circle()
-          .stroke(Color.efLine, lineWidth: 1)
-          .padding(side * 0.03)
-        Circle()
-          .stroke(Color.efLine.opacity(0.75), lineWidth: 1)
-          .padding(side * 0.19)
-        Circle()
-          .stroke(Color.efLine.opacity(0.55), lineWidth: 1)
-          .padding(side * 0.34)
-
-        FinderBeam(direction: .degrees(-90))
-          .fill(
-            RadialGradient(
-              colors: [Color.efText.opacity(0.03), Color.efText.opacity(0.25)],
-              center: .center,
-              startRadius: side * 0.08,
-              endRadius: side * 0.5
-            )
-          )
-          .rotationEffect(.degrees(scanAngle))
-
-        Circle()
-          .fill(Color.efBackground.opacity(0.94))
-          .stroke(Color.efLine, lineWidth: 1)
-          .frame(width: side * 0.48, height: side * 0.48)
-
-        VStack(spacing: 2) {
-          Text(distance?.formatted(.number.precision(.fractionLength(1))) ?? "—")
-            .font(.system(size: 48, weight: .semibold, design: .rounded))
-            .foregroundStyle(Color.efText)
-            .monospacedDigit()
-          Text(model.t("米", "m"))
-            .font(.subheadline)
-            .foregroundStyle(Color.efSubtext)
-        }
-
-        if direction != nil, distance != nil {
-          Circle()
-            .stroke(Color.efText, lineWidth: 1.5)
-            .frame(width: 30, height: 30)
-            .scaleEffect(isPulsing ? 1.65 : 0.75)
-            .opacity(isPulsing ? 0 : 0.65)
-            .offset(targetOffset(radius: targetRadius))
-          Circle()
+    if let distance, distance.isFinite, distance > 0.01 {
+      VStack(spacing: 12) {
+        if let azimuth, azimuth.isFinite {
+          FinderArrowhead()
             .fill(Color.efText)
-            .frame(width: 14, height: 14)
-            .shadow(color: Color.efText.opacity(0.65), radius: 12)
-            .offset(targetOffset(radius: targetRadius))
+            .aspectRatio(1, contentMode: .fit)
+            .frame(height: 172)
+            .rotationEffect(.degrees(azimuth))
+            .accessibilityLabel(model.t(
+              "方位角 \(azimuth.formatted(.number.precision(.fractionLength(0)))) 度",
+              "Bearing \(azimuth.formatted(.number.precision(.fractionLength(0)))) degrees"))
         }
+        Text("\(distance.formatted(.number.precision(.fractionLength(1)))) \(model.t("米", "m"))")
+          .font(.largeTitle.weight(.semibold))
+          .monospacedDigit()
+        Text(azimuth?.isFinite == true
+          ? model.t("跟随箭头方向前进", "Follow the arrow")
+          : model.t("请缓慢移动手机以获取方向", "Move your phone slowly to find the direction"))
+          .font(.subheadline)
+          .foregroundStyle(Color.efSubtext)
       }
-      .frame(width: side, height: side)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .multilineTextAlignment(.center)
+      .padding(24)
+      .frame(maxWidth: .infinity)
+      .foregroundStyle(Color.efText)
+      .background(Color.efPaper, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.efLine.opacity(0.5)))
+      .accessibilityElement(children: .combine)
+      .transaction { $0.animation = nil }
     }
-    .frame(maxWidth: 300, maxHeight: 300)
-    .aspectRatio(1, contentMode: .fit)
-    .onAppear {
-      scanAngle = 0
-      isPulsing = false
-      guard !reduceMotion else { return }
-      withAnimation(.linear(duration: 2).repeatForever(autoreverses: false)) {
-        scanAngle = 360
-      }
-      withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-        isPulsing = true
-      }
-    }
-    .onDisappear {
-      scanAngle = 0
-      isPulsing = false
-    }
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(
-      distance.map {
-        model.t(
-          "距离 \($0.formatted(.number.precision(.fractionLength(1)))) 米",
-          "\($0.formatted(.number.precision(.fractionLength(1)))) meters")
-      } ?? model.t("正在等待测距", "Waiting for distance"))
-  }
-
-  private func targetOffset(radius: CGFloat) -> CGSize {
-    CGSize(
-      width: cos(direction?.radians ?? 0) * radius,
-      height: sin(direction?.radians ?? 0) * radius
-    )
   }
 }
+
+#if DEBUG
+#Preview("UWB 方向箭头 · 示例数据") {
+  VStack {
+    Text("UWB 方向箭头 · 示例数据")
+    WaveFinderView(distance: 1.5, azimuth: 135)
+  }
+  .environment(AppModel())
+}
+#endif

@@ -23,14 +23,14 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSAlarmKitUsageDescription</key>
-	<string>按下遥控器找手机按钮后使用系统闹钟帮助找到手机。</string>
+	<string>按下找手机按键后，使用系统闹钟帮助找到手机。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>连接遥控器、查找标签并向墨水屏传输图片。</string>
+	<string>查找标签、连接拍照和找手机按键，并向墨水屏传输图片。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>连接 EasyFind 配件。</string>
 	<key>NSCameraUsageDescription</key>

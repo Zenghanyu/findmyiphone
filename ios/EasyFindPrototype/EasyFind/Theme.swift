@@ -81,11 +81,8 @@ struct ConnectedLabel: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
-    Label(
-      model.devices.ready
-        ? model.t("已连接遥控器", "Remote connected") : model.t("遥控器未连接", "Remote disconnected"),
-      systemImage: "dot.radiowaves.left.and.right"
-    )
+    Label(model.devices.ready ? model.t("按键功能已就绪", "Button controls ready")
+          : model.t("按键功能未就绪", "Button controls not ready"), systemImage: "button.programmable")
     .font(.caption.weight(.medium))
     .foregroundStyle(Color.efText)
   }
