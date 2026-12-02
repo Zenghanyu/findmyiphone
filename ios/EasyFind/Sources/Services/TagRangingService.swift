@@ -22,7 +22,7 @@ final class TagRangingService {
 
     private var bleConnections: [String: Connection] = [:]
     private var rangingSessions: [String: RangingSession] = [:]
-    private var pendingConnectAddresses = Set<String>()
+    private var pendingConnections: [String: (peripheral: CBPeripheral, keepalive: BleKeepalivePolicy)] = [:]
     private var pendingConnectCompletions: [String: [(@MainActor (Bool) -> Void)]] = [:]
 
     /// 会话状态回调（address → state）。
@@ -53,7 +53,7 @@ final class TagRangingService {
 
     // MARK: - BLE 连接池
 
-    /// 建立带 keepalive 的持久 BLE 连接。连接失败时 keepalive 会无限期后台重连。
+    /// 初次连接失败由用户重新选择，不启动后台重试。
     /// 不创建 RangingSession——由 `session(address:autoStartRanging:)` 按需创建。
     func connect(peripheral: CBPeripheral, address: String,
                  completion: @escaping @MainActor (Bool) -> Void) {
@@ -61,12 +61,8 @@ final class TagRangingService {
             completion(true)
             return
         }
-        // 防止同地址并发连接竞态
-        guard !pendingConnectAddresses.contains(address) else {
-            pendingConnectCompletions[address, default: []].append(completion)
-            return
-        }
-        pendingConnectAddresses.insert(address)
+        pendingConnectCompletions[address, default: []].append(completion)
+        guard pendingConnections[address] == nil else { return }
 
         let keepalive = BleKeepalivePolicy(
             centralManager: TagScanner.shared.centralManager,
@@ -80,31 +76,22 @@ final class TagRangingService {
             self.replaceTransportForReconnect(address: address, peripheral: reconnectedPeripheral)
         }
 
+        pendingConnections[address] = (peripheral, keepalive)
+        // Scanner callbacks already run on the central manager's main queue.
         TagScanner.shared.connect(peripheral) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else {
-                    keepalive.close()
-                    completion(false)
-                    return
-                }
-                self.pendingConnectAddresses.remove(address)
-                let waiters = self.pendingConnectCompletions.removeValue(forKey: address) ?? []
-                switch result {
-                case .success(let connectedPeripheral):
-                    let transport = CoreBluetoothTransport(peripheral: connectedPeripheral)
-                    self.bleConnections[address] = Connection(
-                        peripheral: connectedPeripheral,
-                        transport: transport,
-                        keepalive: keepalive
-                    )
-                    completion(true)
-                    for waiter in waiters { waiter(true) }
-                case .failure:
-                    // 初始连接失败：keepalive 重试接管
-                    keepalive.onDisconnected()
-                    completion(false)
-                    for waiter in waiters { waiter(false) }
-                }
+            guard let self, self.pendingConnections[address]?.keepalive === keepalive else { return }
+            self.pendingConnections.removeValue(forKey: address)
+            let waiters = self.pendingConnectCompletions.removeValue(forKey: address) ?? []
+            switch result {
+            case .success(let connectedPeripheral):
+                let transport = CoreBluetoothTransport(peripheral: connectedPeripheral)
+                self.bleConnections[address] = Connection(
+                    peripheral: connectedPeripheral, transport: transport, keepalive: keepalive
+                )
+                for waiter in waiters { waiter(true) }
+            case .failure:
+                keepalive.close()
+                for waiter in waiters { waiter(false) }
             }
         }
     }
@@ -158,9 +145,11 @@ final class TagRangingService {
     /// GATT 就绪后自动 startRanging（已就绪会立即触发）。
     private func wireGattReadyAutoStart(address: String, session: RangingSession) {
         guard let conn = bleConnections[address] else { return }
-        conn.transport.onGattReady = { [weak session] in
+        conn.transport.onGattReady = { [weak self, weak session] in
             DispatchQueue.main.async {
-                session?.startRanging()
+                guard let self, let session, self.rangingSessions[address] === session,
+                      self.bleConnections[address]?.peripheral.state == .connected else { return }
+                session.startRanging()
             }
         }
     }
@@ -191,11 +180,13 @@ final class TagRangingService {
 
     /// 转发会话回调到服务级闭包。
     private func wireHandlers(session: RangingSession, address: String) {
-        session.stateHandler = { [weak self] state in
-            self?.onSessionState?(address, state)
+        session.stateHandler = { [weak self, weak session] state in
+            guard let self, let session, self.rangingSessions[address] === session else { return }
+            self.onSessionState?(address, state)
         }
-        session.rangingHandler = { [weak self] m in
-            self?.onMeasurement?(address, m)
+        session.rangingHandler = { [weak self, weak session] measurement in
+            guard let self, let session, self.rangingSessions[address] === session else { return }
+            self.onMeasurement?(address, measurement)
         }
     }
 
@@ -212,6 +203,28 @@ final class TagRangingService {
     }
 
     // MARK: - 配件指令
+
+    /// Read only through the caller's already-ranging tag; never start a connection for telemetry.
+    func readBattery(address: String, completion: @escaping @MainActor (Int?) -> Void) {
+        guard let session = rangingSessions[address], let conn = bleConnections[address],
+              conn.peripheral.state == .connected, conn.transport.isGattReady else {
+            completion(nil)
+            return
+        }
+        let transport = conn.transport
+        session.requestBattery { [weak self, weak session, weak transport] result in
+            Task { @MainActor in
+                guard let self, let session, let transport,
+                      self.rangingSessions[address] === session, let current = self.bleConnections[address],
+                      current.transport === transport, current.peripheral.state == .connected,
+                      transport.isGattReady, case .success(let level) = result, (0...100).contains(level) else {
+                    completion(nil)
+                    return
+                }
+                completion(level)
+            }
+        }
+    }
 
     func playSound(address: String, completion: ((Bool) -> Void)? = nil) {
         if let session = rangingSessions[address] {
@@ -244,17 +257,23 @@ final class TagRangingService {
     // MARK: - 断开
 
     func disconnect(address: String) {
-        rangingSessions[address]?.stopRanging()
-        rangingSessions.removeValue(forKey: address)
-        guard let conn = bleConnections.removeValue(forKey: address) else { return }
-        conn.keepalive.close()
-        conn.transport.signalClosed()
-        conn.transport.close()
-        TagScanner.shared.disconnect(conn.peripheral)
+        let session = rangingSessions.removeValue(forKey: address)
+        let conn = bleConnections.removeValue(forKey: address)
+        let pending = pendingConnections.removeValue(forKey: address)
+        let waiters = pendingConnectCompletions.removeValue(forKey: address) ?? []
+        pending?.keepalive.close()
+        conn?.keepalive.close()
+        conn?.transport.signalClosed()
+        session?.stopRanging()
+        if let session { session.close() } else { conn?.transport.close() }
+        if let peripheral = conn?.peripheral ?? pending?.peripheral {
+            TagScanner.shared.disconnect(peripheral)
+        }
+        for waiter in waiters { waiter(false) }
     }
 
     func disconnectAll() {
-        for address in Array(bleConnections.keys) {
+        for address in Set(bleConnections.keys).union(pendingConnections.keys) {
             disconnect(address: address)
         }
     }

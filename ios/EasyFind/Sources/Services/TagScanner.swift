@@ -37,7 +37,18 @@ final class TagScanner: NSObject, CBCentralManagerDelegate {
 
     private(set) var centralManager: CBCentralManager!
     private var discovered: [String: ScannedTag] = [:]
-    private var pendingConnects: [UUID: (Result<CBPeripheral, Error>) -> Void] = [:]
+    private struct Request {
+        let peripheral: CBPeripheral
+        let completion: (Result<CBPeripheral, Error>) -> Void
+    }
+    private enum Link {
+        case connecting(Request)
+        case connected(CBPeripheral)
+        // CoreBluetooth reports a peripheral, not an attempt ID. Drain the old
+        // cancellation before issuing a new user request for the same UUID.
+        case cancelling(CBPeripheral, next: Request?)
+    }
+    private var links: [UUID: Link] = [:]
 
     /// 蓝牙状态变化（主线程回调）。
     var onBluetoothStateChanged: ((CBManagerState) -> Void)?
@@ -75,19 +86,45 @@ final class TagScanner: NSObject, CBCentralManagerDelegate {
     // MARK: - 连接
 
     func connect(_ peripheral: CBPeripheral, completion: @escaping (Result<CBPeripheral, Error>) -> Void) {
-        pendingConnects[peripheral.identifier] = completion
+        let request = Request(peripheral: peripheral, completion: completion)
+        if case .cancelling(let old, _) = links[peripheral.identifier] {
+            links[peripheral.identifier] = .cancelling(old, next: request)
+            return
+        }
+        links[peripheral.identifier] = .connecting(request)
         centralManager.connect(peripheral, options: nil)
     }
 
     func disconnect(_ peripheral: CBPeripheral) {
-        guard centralManager.state == .poweredOn else { return }
-        centralManager.cancelPeripheralConnection(peripheral)
+        let id = peripheral.identifier
+        guard let link = links[id] else { return }
+        if case .cancelling(let old, _) = link {
+            links[id] = .cancelling(old, next: nil)
+        } else if centralManager.state == .poweredOn {
+            links[id] = .cancelling(peripheral, next: nil)
+            centralManager.cancelPeripheralConnection(peripheral)
+        } else {
+            links.removeValue(forKey: id)
+        }
     }
 
     // MARK: - CBCentralManagerDelegate
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central.state != .poweredOn else {
+            onBluetoothStateChanged?(central.state)
+            return
+        }
+        let interrupted = links.values
+        links.removeAll()
         onBluetoothStateChanged?(central.state)
+        for link in interrupted {
+            switch link {
+            case .connecting(let request), .cancelling(_, .some(let request)):
+                request.completion(.failure(CBError(.notConnected)))
+            default: break
+            }
+        }
     }
 
     func centralManager(
@@ -116,17 +153,37 @@ final class TagScanner: NSObject, CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        let completion = pendingConnects.removeValue(forKey: peripheral.identifier)
-        completion?(.success(peripheral))
+        let id = peripheral.identifier
+        if case .cancelling(let old, _) = links[id], old === peripheral {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        guard case .connecting(let request) = links[id], request.peripheral === peripheral else { return }
+        links[id] = .connected(peripheral)
+        request.completion(.success(peripheral))
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        let completion = pendingConnects.removeValue(forKey: peripheral.identifier)
-        completion?(.failure(error ?? NSError(domain: "TagScanner", code: -1,
-                                              userInfo: [NSLocalizedDescriptionKey: "连接失败"])))
+        finishLink(peripheral, error: error)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        onDisconnected?(peripheral)
+        finishLink(peripheral, error: error)
+    }
+
+    private func finishLink(_ peripheral: CBPeripheral, error: Error?) {
+        let id = peripheral.identifier
+        switch links[id] {
+        case .cancelling(let old, let next) where old === peripheral:
+            links.removeValue(forKey: id)
+            if let next { connect(next.peripheral, completion: next.completion) }
+        case .connecting(let request) where request.peripheral === peripheral:
+            links.removeValue(forKey: id)
+            request.completion(.failure(error ?? CBError(.notConnected)))
+        case .connected(let active) where active === peripheral:
+            links.removeValue(forKey: id)
+            onDisconnected?(peripheral)
+        default: break
+        }
     }
 }

@@ -149,7 +149,9 @@ final class CoreBluetoothTransport: NSObject, TransportHandle, CBPeripheralDeleg
     }
 
     func signalClosed() {
-        dispatch { [weak self] in self?.receiveCallback?.onClose() }
+        // close() clears the callback slot before the queued notification runs.
+        guard let receiver = receiveCallback else { return }
+        dispatch { receiver.onClose() }
     }
 
     // MARK: - CBPeripheralDelegate

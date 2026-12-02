@@ -6,13 +6,15 @@ import SwiftUI
 @MainActor @Observable
 final class AppModel {
   let devices = DeviceController()
-  let ranging = RangingController()
+  let ranging: RangingController
+  let tagHistory: SavedTagHistory
   let notifications = NotificationScheduler()
+  let tagLinkAlerts = TagLinkAlerts()
   let backend = BackendConnection()
   let generator = ArtworkGenerator()
   let ink = InkTransferController()
   let inkArtwork = InkArtworkController()
-  var deviceName = "我的随身屏" { didSet { save() } }
+  var deviceName = "EasyFind" { didSet { save() } }
   var appearance: AppAppearance = .system { didSet { save() } }
   var language: AppLanguage = .chinese {
     didSet {
@@ -22,7 +24,12 @@ final class AppModel {
   }
   private(set) var artworkRevision = UUID()
   var errorMessage: String?
-  var selectedTab: AppTab = .device { didSet { save() } }
+  var selectedTab: AppTab = .device {
+    didSet {
+      if selectedTab != oldValue { ranging.releaseOwner() }
+      save()
+    }
+  }
   var artwork: ArtworkKind = .mountain {
     didSet {
       invalidateInkArtwork()
@@ -82,6 +89,8 @@ final class AppModel {
   init() {
     let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent(AppEnvironment.storageName, isDirectory: true)
+    tagHistory = SavedTagHistory(url: root.appendingPathComponent("saved-tags-v1.json"))
+    ranging = RangingController(history: tagHistory)
     store = JSONFileStore(url: root.appendingPathComponent("settings-v2.json"))
     photos = PhotoRepository(url: root.appendingPathComponent("selected-photo.data"))
     do {
@@ -91,7 +100,7 @@ final class AppModel {
         if let saved { try store.save(saved) }
       }
       if let saved {
-        deviceName = saved.deviceName ?? "我的随身屏"
+        deviceName = saved.deviceName ?? "EasyFind"
         appearance = saved.appearance ?? .system
         language = saved.language ?? .chinese
         selectedTab = saved.selectedTab
@@ -117,11 +126,27 @@ final class AppModel {
       storageFailed = true
       errorMessage = "本地数据读取失败，原文件已保留：" + error.localizedDescription
     }
+    tagHistory.onWriteFailure = { [weak self] in
+      guard let self else { return }
+      self.errorMessage = self.t("无法保存标签记录。", "Couldn’t save tag history.")
+    }
+    tagHistory.onUnexpectedDisconnect = { [weak self] id in
+      guard let self else { return }
+      self.tagLinkAlerts.deliver(id: id, model: self)
+    }
+    tagHistory.onConfirmedConnection = { [weak self] id in self?.tagLinkAlerts.clear(id: id) }
     loaded = true
     save()
     devices.setPhoneEnabled(phoneLookupEnabled)
     schedule()
   }
+  func forgetTag(_ id: UUID) -> Bool {
+    guard tagHistory.forget(id) else { return false }
+    ranging.releaseOwner(for: id)
+    tagLinkAlerts.clear(id: id)
+    return true
+  }
+
   private func save() {
     guard loaded, !storageFailed, !updatingRule else { return }
     do {
@@ -262,7 +287,7 @@ enum AppAppearance: String, Codable, CaseIterable, Identifiable {
 }
 
 enum AppTab: String, Codable {
-  case device, ink, reminders
+  case device, ink, reminders, tags
 }
 
 enum ArtworkKind: String, Codable, CaseIterable, Identifiable {
@@ -321,7 +346,7 @@ struct ReminderItem: Identifiable, Codable, Hashable {
 }
 
 enum DeviceRoute: Hashable {
-  case camera, find, phone, settings
+  case camera, find(UUID?), phone, settings
 }
 
 enum InkRoute: Hashable {
